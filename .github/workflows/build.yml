@@ -1,0 +1,151 @@
+name: Build PZY Killerender
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'PZY-Killerender-0.1.0-alpha-SOURCE.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Minecraft 1.21.11 Renderer
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle 9.2.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+
+      - name: Extract the uploaded PZY source ZIP
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="$GITHUB_WORKSPACE/PZY-Killerender-0.1.0-alpha-SOURCE.zip"
+          if [ ! -f "$ARCHIVE" ]; then
+            echo "::error::Missing PZY-Killerender-0.1.0-alpha-SOURCE.zip in the repository root. Upload the ZIP as a file; do not extract it manually."
+            echo "Repository root files:"
+            find . -maxdepth 2 -type f -print | sort
+            exit 1
+          fi
+
+          PACK_DIR="$RUNNER_TEMP/pzy-killerender-source-pack"
+          mkdir -p "$PACK_DIR"
+          unzip -q "$ARCHIVE" -d "$PACK_DIR"
+
+          MANIFEST="$(find "$PACK_DIR" -type f -name SOURCE_MANIFEST.json -print -quit)"
+          if [ -z "$MANIFEST" ]; then
+            echo "::error::The uploaded ZIP is not a PZY Killerender source pack (SOURCE_MANIFEST.json not found)."
+            exit 1
+          fi
+          PACK_ROOT="$(dirname "$MANIFEST")"
+          test -f "$PACK_ROOT/scripts/apply_pzy.py"
+          echo "pack_root=$PACK_ROOT" >> "$GITHUB_OUTPUT"
+          echo "PZY source pack extracted from: $ARCHIVE"
+
+      - name: Get the Android Vulkan renderer source (pinned revision)
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO="https://github.com/PinguPen/VulkanMod-Android.git"
+          COMMIT="a43c82539b07ce52f98b172c1d0eb3aea31bac4d"
+          DIR="$GITHUB_WORKSPACE/_pzy_renderer_source"
+
+          git init "$DIR"
+          git -C "$DIR" remote add origin "$REPO"
+          git -C "$DIR" fetch --depth 1 origin "$COMMIT"
+          git -C "$DIR" checkout --detach FETCH_HEAD
+
+          ACTUAL="$(git -C "$DIR" rev-parse HEAD)"
+          if [ "$ACTUAL" != "$COMMIT" ]; then
+            echo "::error::Upstream source revision mismatch. Expected $COMMIT, got $ACTUAL"
+            exit 1
+          fi
+          echo "project_dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Pinned Android renderer source: $ACTUAL"
+
+      - name: Apply PZY project identity, icon and Thai settings labels
+        shell: bash
+        env:
+          PACK_ROOT: ${{ steps.source.outputs.pack_root }}
+          PROJECT_DIR: ${{ steps.upstream.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          python3 "$PACK_ROOT/scripts/apply_pzy.py" "$PROJECT_DIR" "$PACK_ROOT"
+
+      - name: Build PZY Killerender JAR
+        working-directory: _pzy_renderer_source
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --version
+          gradle build --no-daemon --stacktrace
+
+      - name: Collect JAR and complete source snapshot
+        id: collect
+        working-directory: _pzy_renderer_source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+
+          JAR="build/libs/PZY-Killerender-0.1.0-alpha.jar"
+          if [ ! -f "$JAR" ]; then
+            echo "::error::Expected remapped JAR was not produced: $JAR"
+            echo "Files actually produced in build/libs:"
+            find build/libs -maxdepth 1 -type f -printf '%f\n' 2>/dev/null | sort || true
+            exit 1
+          fi
+          cp "$JAR" "$GITHUB_WORKSPACE/dist/"
+
+          cat > "$GITHUB_WORKSPACE/dist/BUILD-INFO.txt" <<'INFO'
+          PZY Killerender 0.1.0 Alpha
+          Minecraft: 1.21.11
+          Java: 21
+          Loader: Fabric
+          Android renderer base: PinguPen/VulkanMod-Android
+          Pinned source commit: a43c82539b07ce52f98b172c1d0eb3aea31bac4d
+          First target device: Samsung Galaxy A07 4G / Helio G99 / Mali-G57 MC2
+          Runtime status: Build artifact only; Android device runtime testing is still required.
+          INFO
+
+          zip -qr "$GITHUB_WORKSPACE/dist/PZY-Killerender-0.1.0-alpha-FULL-SOURCE.zip" . \
+            -x './.git/*' './.gradle/*' './build/*' './**/.DS_Store'
+
+          echo "JAR collected: $JAR"
+          echo "Full source snapshot collected."
+
+      - name: Upload PZY Killerender JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: PZY-Killerender-0.1.0-alpha-JAR
+          path: dist/PZY-Killerender-0.1.0-alpha.jar
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload complete source project
+        uses: actions/upload-artifact@v4
+        with:
+          name: PZY-Killerender-0.1.0-alpha-FULL-SOURCE
+          path: |
+            dist/PZY-Killerender-0.1.0-alpha-FULL-SOURCE.zip
+            dist/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 90
